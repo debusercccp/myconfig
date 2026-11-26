@@ -4,22 +4,22 @@ indicator-thickness=10
 show-failed-attempts
 
 # Formato RRGGBB senza #
-color=1a110f
-inside-color=1a110f
-inside-clear-color=e7bdb1
-inside-ver-color=ffb59f
+color=1a1112
+inside-color=1a1112
+inside-clear-color=e5bdc0
+inside-ver-color=ffb2ba
 inside-wrong-color=ffb4ab
 
-ring-color=ffb59f
-ring-clear-color=e7bdb1
-ring-ver-color=ffb59f
+ring-color=ffb2ba
+ring-clear-color=e5bdc0
+ring-ver-color=ffb2ba
 ring-wrong-color=ffb4ab
 
-line-color=1a110f
-key-hl-color=ffb59f
+line-color=1a1112
+key-hl-color=ffb2ba
 bs-hl-color=ffb4ab
 
-text-color=f1dfda
-text-clear-color=1a110f
-text-ver-color=1a110f
-text-wrong-color=1a110f
+text-color=f0dedf
+text-clear-color=1a1112
+text-ver-color=1a1112
+text-wrong-color=1a1112

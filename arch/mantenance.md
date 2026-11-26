@@ -250,8 +250,114 @@ Target = *
 [Action]
 Description = Controllo presenza file .pacnew o .pacsave...
 When = PostTransaction
-Exec = /usr/bin/bash -c "if pacdiff -o > /dev/null 2>&1; then echo -e '\n\e[1;31m==> ATTENZIONE: Trovati file .pacnew o .pacsave non gestiti!\e[0m'; pacdiff -o; echo -e '\e[1;33mEsegui: sudo DIFFPROG=\"nvim -d\" pacdiff\e[0m\n'; fi"
+Exec = /usr/bin/bash -c "out=$(pacdiff -o 2>/dev/null); if [ -n \"$out\" ]; then echo -e '\n\e[1;31m==> ATTENZIONE: Trovati file .pacnew o .pacsave non gestiti!\e[0m'; echo \"$out\"; echo -e '\e[1;33mEsegui: sudo DIFFPROG=\"nvim -d\" pacdiff\e[0m\n'; fi"
 
 ```
 
+Copia: [`etc/pacman.d/hooks/99-pacnew-warn.hook`](etc/pacman.d/hooks/99-pacnew-warn.hook).
 
+> **Nota (corretto il 26/11/2026):** `pacdiff -o` esce con codice 0 anche quando non trova niente. La versione precedente controllava il codice di uscita e quindi mostrava l'avviso a **ogni** transazione. Ora si controlla che l'output non sia vuoto.
+
+
+
+---
+
+## 6. Spegnimento durante `pacman -Syu` / sistema che non si avvia
+
+Successo il 26/11/2026: il portatile si è spento durante gli hook post-transazione (mentre DKMS compilava nvidia). I pacchetti erano già tutti installati, ma l'hook `60-mkinitcpio-remove` aveva già tolto il kernel vecchio da `/boot`, mentre `90-mkinitcpio-install`, che copia quello nuovo, non è mai partito. Risultato: GRUB mostrava solo "UEFI Firmware Settings" e "Arch Linux snapshots".
+
+> **Attenzione:** in questo caso la voce **"Arch Linux snapshots" non serve**. Gli snapshot contengono `/`, ma il kernel e l'initramfs stanno sulla ESP (`/boot`, vfat), che non viene salvata negli snapshot. Serve la **live USB**: tienine sempre una pronta.
+
+### Come funziona un aggiornamento (per capire dove si è rotto)
+
+1. `05-snap-pac-pre`: snapshot "pre"
+2. `60-mkinitcpio-remove` e `71-dkms-remove`: rimuovono kernel e moduli vecchi
+3. `transaction started` → estrazione dei file → `transaction completed`
+4. hook post-transazione in ordine: depmod, **`70-dkms-install`** (lento), **`90-mkinitcpio-install`** (kernel e initramfs in /boot), icone, schemi, desktop database…
+5. `zz-snap-pac-post`: snapshot "post"
+
+Le ultime righe di `/var/log/pacman.log` dicono in quale fase si è fermato:
+- **Manca `transaction completed`:** i file dei pacchetti possono essere a metà → vanno reinstallati tutti.
+- **C'è `transaction completed`:** i file sono a posto, mancano solo gli hook successivi → basta rieseguirli (reinstallando).
+
+### A. Ripristino dalla live USB
+
+```bash
+# 1. monta la root e fai il chroot (le altre partizioni le monta "mount -a" da fstab)
+mount -o subvol=@ /dev/nvme0n1p2 /mnt
+arch-chroot /mnt
+mount -a
+
+# 2. PRIMA di lanciare pacman: guarda com'è finita l'ultima transazione
+#    e salva la lista dei pacchetti (un nuovo pacman la renderebbe "non più l'ultima")
+tail -30 /var/log/pacman.log
+PKGS=$(sed -n "$(grep -n 'transaction started' /var/log/pacman.log | tail -1 | cut -d: -f1),\$p" \
+       /var/log/pacman.log | grep -oP '\[ALPM\] (upgraded|installed|reinstalled|downgraded) \K\S+' | sort -u)
+echo $PKGS
+
+# 3. sblocca pacman (solo se non c'è nessun pacman in esecuzione, e in chroot non c'è)
+rm -f /var/lib/pacman/db.lck
+
+# 4. completa l'aggiornamento e reinstalla i pacchetti di quella transazione:
+#    così rigirano TUTTI gli hook (dkms, mkinitcpio, cache varie)
+pacman -Syu
+pacman -S $PKGS
+
+# 5. se tra i pacchetti c'era grub (il binario sulla ESP non si aggiorna da solo)
+grub-install --target=x86_64-efi --efi-directory=/boot --removable
+grub-mkconfig -o /boot/grub/grub.cfg
+
+# 6. controlla che il kernel ci sia ed esci
+ls -l /boot          # devono esserci vmlinuz-linux e initramfs-linux.img
+exit
+umount -R /mnt
+reboot
+```
+
+### B. Diagnostica dopo il riavvio
+
+Lo script `diag-boot.sh` (in questa cartella) è in **sola lettura** e raccoglie tutto in un file:
+
+```bash
+sudo bash ~/dotfiles/myconfig/arch/diag-boot.sh
+# → /var/tmp/diag-boot-AAAAMMGG-HHMM.txt
+```
+
+Cosa guardare, sezione per sezione:
+
+| Sezione | È a posto se… | Se non lo è |
+|---|---|---|
+| 1. Ultima transazione | `COMPLETATA` e nella lista degli hook c'è `zz-snap-pac-post.hook` | reinstalla i pacchetti della transazione (punto A.4, anche senza chroot) |
+| 1b. Versioni | tutte `OK` | `sudo pacman -S <pacchetto>` |
+| 2. Integrità | nessun file mancante/alterato, nessun file da 0 byte recente | reinstalla il pacchetto proprietario |
+| 3. Kernel | `uname -r` = `pacman -Q linux`, `dkms status` = installed, vermagic nvidia = kernel attuale | `sudo dkms autoinstall` oppure reinstalla `nvidia-open-dkms`, poi `sudo mkinitcpio -P` |
+| 4. ESP / bootloader | nessun avviso `FAT-fs`, versione di `bootctl` (Product) = pacchetto grub | vedi sotto: fsck dell'ESP / `grub-install` |
+| 5. GRUB | solo "Arch Linux", "Advanced options", "UEFI Firmware Settings", "Arch Linux snapshots" | controlla gli script eseguibili in `/etc/grub.d` e `GRUB_DISABLE_BOOTNEXT` |
+| 6. Btrfs | tutti i contatori a 0 | scrub (sotto); se gli errori persistono, controlla il disco con `smartctl` |
+| 7. Log | nessuna unità fallita; l'ultima riga del boot precedente indica l'ora dello spegnimento | |
+| 8. Pacnew | nessun file nato dall'aggiornamento | `sudo DIFFPROG="nvim -d" pacdiff` |
+| 9. Snapper | nessun "pre" senza "post", a parte quelli noti | solo estetico: `sudo snapper -c root modify -d "descrizione" N` |
+
+### C. Controlli dopo uno spegnimento brusco
+
+```bash
+# ESP (vfat): serve dosfstools; -n = sola lettura, poi -a solo se trova errori
+sudo umount /boot && sudo fsck.vfat -n /dev/nvme0n1p1; sudo mount /boot
+
+# Btrfs: scrub in primo piano (~2 minuti per 260 GiB)
+sudo btrfs scrub start -B -d /
+```
+
+I messaggi `system.journal corrupted or uncleanly shut down` al boot successivo sono normali: journald sostituisce i file da solo.
+
+### Scelte di configurazione da non annullare (fatte il 26/11/2026)
+
+- **GRUB è installato `--removable`**: c'è solo `/boot/EFI/BOOT/BOOTX64.EFI` e in NVRAM non c'è nessuna voce GRUB. Dopo ogni aggiornamento del pacchetto `grub` va rilanciato `grub-install` (punto A.5), altrimenti il binario sulla ESP resta alla versione vecchia.
+- **Voci "EFI BootNext" disattivate** con `GRUB_DISABLE_BOOTNEXT=true` in `/etc/default/grub`. Non usare `NoUpgrade` per `31_efi_bootnext`: pacman creerebbe un `.pacnew` eseguibile e `grub-mkconfig` eseguirebbe anche quello (non scarta i `.pacnew`).
+- **Niente UKI**: `default_uki` e `fallback_uki` sono commentati in `/etc/mkinitcpio.d/linux.preset` e `/etc/grub.d/15_uki` non è eseguibile.
+- **`cpu-epp.service`** ha `WantedBy=graphical.target`: con `multi-user.target` formava un ciclo d'ordinamento con power-profiles-daemon e non partiva mai.
+
+### Prevenzione
+
+- Aggiorna con l'**alimentatore collegato**: la compilazione DKMS di nvidia è lunga e assorbe molta energia.
+- Tieni una **live USB** Arch aggiornata.

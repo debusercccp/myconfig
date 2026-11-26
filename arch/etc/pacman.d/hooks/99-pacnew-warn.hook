@@ -8,4 +8,4 @@ Target = *
 [Action]
 Description = Controllo presenza file .pacnew o .pacsave...
 When = PostTransaction
-Exec = /usr/bin/bash -c "if pacdiff -o > /dev/null 2>&1; then echo -e '\n\e[1;31m==> ATTENZIONE: Trovati file .pacnew o .pacsave non gestiti!\e[0m'; pacdiff -o; echo -e '\e[1;33mEsegui: sudo DIFFPROG=\"nvim -d\" pacdiff\e[0m\n'; fi"
+Exec = /usr/bin/bash -c "out=$(pacdiff -o 2>/dev/null); if [ -n \"$out\" ]; then echo -e '\n\e[1;31m==> ATTENZIONE: Trovati file .pacnew o .pacsave non gestiti!\e[0m'; echo \"$out\"; echo -e '\e[1;33mEsegui: sudo DIFFPROG=\"nvim -d\" pacdiff\e[0m\n'; fi"
